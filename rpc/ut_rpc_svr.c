@@ -91,6 +91,7 @@ rpc_svr *rpc_svr_create(rpc_svr_cfg *cfg, rpc_svr_type *type, void *privdata)
     svr->on_open = type->on_open;
     svr->on_thread_start = type->on_thread_start;
     svr->on_thread_stop = type->on_thread_stop;
+    svr->on_hub_send = type->on_hub_send;
 
     nw_svr_type raw_type;
     memset(&raw_type, 0, sizeof(raw_type));
@@ -130,6 +131,8 @@ rpc_svr *rpc_svr_create(rpc_svr_cfg *cfg, rpc_svr_type *type, void *privdata)
             hub_type.on_thread_start = on_thread_start;
         if (type->on_thread_stop)
             hub_type.on_thread_stop = on_thread_stop;
+        /* what rpc_hub_send brings: rpc's own packets go raw */
+        hub_type.on_send = type->on_hub_send;
         svr->hub = nw_hub_create(&hub_cfg, &hub_type, svr);
     }
     if (svr->raw_svr == NULL && svr->hub == NULL) {
@@ -183,8 +186,21 @@ int rpc_svr_send(rpc_svr *svr, uint64_t id, rpc_pkg *pkg)
 int rpc_svr_send_raw(rpc_svr *svr, uint64_t id, const void *data, size_t size)
 {
     if (svr->hub)
-        return nw_hub_send(svr->hub, id, data, size);
+        return nw_hub_send_raw(svr->hub, id, data, size);
     return nw_svr_send(svr->raw_svr, id, data, size);
+}
+
+int rpc_hub_send(rpc_svr *svr, uint64_t id, const void *data, size_t size)
+{
+    if (svr->on_hub_send == NULL)
+        return -1;
+    if (svr->hub)
+        return nw_hub_send(svr->hub, id, data, size);
+    nw_ses *ses = nw_svr_get(svr->raw_svr, id);
+    if (ses == NULL)
+        return -1;
+    svr->on_hub_send(ses, data, size);
+    return 0;
 }
 
 int rpc_svr_broadcast(rpc_svr *svr, rpc_pkg *pkg)
@@ -210,7 +226,7 @@ int rpc_svr_broadcast(rpc_svr *svr, rpc_pkg *pkg)
 
     int ret = 0;
     if (svr->hub) {
-        ret = nw_hub_broadcast(svr->hub, data, size);
+        ret = nw_hub_broadcast_raw(svr->hub, data, size);
     } else {
         nw_svr_broadcast(svr->raw_svr, data, size);
     }

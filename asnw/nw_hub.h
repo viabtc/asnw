@@ -27,9 +27,10 @@
  * a single threaded server: ses->svr is the nw_svr of that worker (the
  * privdata of every nw_svr of a hub is the one given to nw_hub_create,
  * unless a layer creates them itself with on_svr_create: see nw_ws.h and
- * nw_http.h for theirs), and every nw_svr function can be used on it and on the connections of
- * the same worker (nw_ses_send, nw_svr_close, nw_svr_shutdown, the
- * timeouts, the iterator ...). there are no locks to take.
+ * nw_http.h for theirs), and every nw_svr function can be used on it and
+ * on the connections of the same worker (nw_ses_send, nw_svr_close,
+ * nw_svr_shutdown, the timeouts, the iterator ...). there are no locks to
+ * take.
  *
  * what is new is that connections on different workers cannot touch each
  * other directly, and that your own data, if several connections share
@@ -38,10 +39,11 @@
  *
  * to reach a connection from another thread - another worker, the hub
  * thread, a thread of your own - there is its id and the functions below:
- * nw_hub_send, nw_hub_close, nw_hub_shutdown, nw_hub_broadcast. they
- * may be called from any thread. on the worker that owns the connection
- * they act at once; from elsewhere the request is queued for that worker
- * (the data is copied) and carried out a moment later.
+ * nw_hub_send, nw_hub_close, nw_hub_shutdown, nw_hub_broadcast, and the
+ * _raw forms of send and broadcast. they may be called from any thread.
+ * on the worker that owns the connection they act at once; from elsewhere
+ * the request is queued for that worker (the data is copied) and carried
+ * out a moment later.
  *
  * the hub thread has none of the connections. to learn something about
  * them (how many, who, what they have done) it asks the workers:
@@ -67,10 +69,10 @@ typedef struct nw_hub_cfg {
     nw_svr_cfg svr;
     /* number of worker threads, 1 to NW_HUB_MAX_THREADS */
     uint32_t thread_count;
-    /* max bytes of data, sent with nw_hub_send and nw_hub_broadcast from
-     * other threads, that may wait for one worker; beyond it they fail. a
-     * worker that is stuck in a callback can then not pile up memory
-     * without end. 0 means no limit.
+    /* max bytes of data, sent with nw_hub_send and nw_hub_broadcast (and
+     * their _raw forms) from other threads, that may wait for one worker;
+     * beyond it they fail. a worker that is stuck in a callback can then
+     * not pile up memory without end. 0 means no limit.
      * what carries no data is not counted and never refused for it: a
      * new connection, nw_hub_close, nw_hub_shutdown, nw_hub_run */
     size_t queue_limit;
@@ -121,8 +123,11 @@ typedef struct nw_hub_type {
      * they are. the layer decides what they mean: it is on the thread
      * where the state of the connection (ses->privdata) may be looked at,
      * so it can check it before it sends, and do more than send.
-     * nw_hub_broadcast calls it once for every connection. ses may be
-     * closed in it */
+     * nw_hub_broadcast calls it once for every connection. what came from
+     * another thread is a copy aligned to 8 bytes, so it may be cast to a
+     * struct of ordinary members (not one that needs 16: long double,
+     * __int128, vectors); sent on the worker itself it is the sender's data
+     * as it was. ses may be closed in it */
     void (*on_send)(nw_ses *ses, const void *data, size_t size);
 } nw_hub_type;
 
@@ -174,7 +179,7 @@ int nw_hub_stop(nw_hub *hub);
 void nw_hub_release(nw_hub *hub);
 
 /*
- * the next four may be called from any thread. requests made by one
+ * the next six may be called from any thread. requests made by one
  * thread for one connection, or for the connections of one worker, are
  * carried out in the order they were made.
  */
@@ -189,6 +194,10 @@ void nw_hub_release(nw_hub *hub);
  * memory). 0 then does not say the connection still exists: if it is gone
  * by the time the worker gets to it, the data is dropped silently */
 int nw_hub_send(nw_hub *hub, uint64_t id, const void *data, size_t size);
+/* the same, but the bytes are sent as they are even in a hub with an
+ * on_send: a layer that has messages of its own for on_send and packets
+ * ready to go (ut_rpc) keeps the two apart this way */
+int nw_hub_send_raw(nw_hub *hub, uint64_t id, const void *data, size_t size);
 
 /* close a connection by id, see nw_svr_close. nothing happens if it is
  * gone. return 0, or -1 if the request could not be queued */
@@ -204,6 +213,8 @@ int nw_hub_shutdown(nw_hub *hub, uint64_t id);
  * failed send. return 0, or -1 if some worker could not be reached
  * (queue_limit, out of memory); the others still get it */
 int nw_hub_broadcast(nw_hub *hub, const void *data, size_t size);
+/* the same, sent as it is past an on_send, see nw_hub_send_raw */
+int nw_hub_broadcast_raw(nw_hub *hub, const void *data, size_t size);
 
 /*
  * the next one is for the hub thread only.

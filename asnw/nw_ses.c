@@ -78,11 +78,22 @@ static void report_errno(nw_ses *ses, const char *what)
     ses->on_error(ses, errmsg);
 }
 
-static void report_decode_error(nw_ses *ses, int ret)
+/* ask decode_pkg where the first message ends. an error is reported here,
+ * and so is a size past the end of the data, which would have the message
+ * read beyond it (a length prefix believed before the bytes were there):
+ * -1 for both */
+static int decode(nw_ses *ses, void *data, size_t size)
 {
+    int ret = ses->decode_pkg(ses, data, size);
+    if (ret >= 0 && (size_t)ret <= size)
+        return ret;
     char errmsg[100];
-    snprintf(errmsg, sizeof(errmsg), "decode msg error: %d", ret);
+    if (ret < 0)
+        snprintf(errmsg, sizeof(errmsg), "decode msg error: %d", ret);
+    else
+        snprintf(errmsg, sizeof(errmsg), "decode msg error: %d bytes of %zu", ret, size);
     ses->on_error(ses, errmsg);
+    return -1;
 }
 
 /* returns the number of bytes written; if less than size, errno tells why */
@@ -200,9 +211,8 @@ static bool stream_decode(nw_ses *ses)
 {
     size_t size = 0;
     while ((size = nw_buf_size(ses->read_buf)) > 0) {
-        int ret = ses->decode_pkg(ses, ses->read_buf->data + ses->read_buf->rpos, size);
+        int ret = decode(ses, ses->read_buf->data + ses->read_buf->rpos, size);
         if (ret < 0) {
-            report_decode_error(ses, ret);
             return false;
         } else if (ret > 0) {
             ses->on_recv_pkg(ses, ses->read_buf->data + ses->read_buf->rpos, ret);
@@ -288,7 +298,39 @@ static void read_stream(nw_ses *ses)
     }
 }
 
-/* every datagram is a message, or nothing */
+/*
+ * the messages of one datagram or seqpacket packet, as many as it holds
+ * (statsd puts several lines in one). a packet can't be completed later:
+ * what is left at its end, not a full message, is dropped and said so. a
+ * pause of reading takes effect at the next packet; a shutdown drops the
+ * rest of this one, as on a stream. return false if a callback closed the
+ * session
+ */
+static bool deliver_packet(nw_ses *ses, size_t size)
+{
+    size_t pos = 0;
+    while (pos < size) {
+        int ret = decode(ses, ses->read_buf->data + pos, size - pos);
+        if (ret < 0)
+            return ses->read_buf != NULL;
+        if (ret == 0) {
+            char errmsg[100];
+            snprintf(errmsg, sizeof(errmsg), "%zu bytes at the end of a packet dropped: not a full message",
+                    size - pos);
+            ses->on_error(ses, errmsg);
+            return ses->read_buf != NULL;
+        }
+        ses->on_recv_pkg(ses, ses->read_buf->data + pos, ret);
+        if (!ses->read_buf)
+            return false;
+        if (ses->closing)
+            return true;
+        pos += ret;
+    }
+    return true;
+}
+
+/* every datagram is a message, several, or nothing */
 static void read_dgram(nw_ses *ses)
 {
     while (true) {
@@ -334,24 +376,34 @@ static void read_dgram(nw_ses *ses)
                 return;
             continue;
         }
-        int pkg_size = ret;
-        ret = ses->decode_pkg(ses, ses->read_buf->data, pkg_size);
-        if (ret < 0) {
-            report_decode_error(ses, ret);
-            if (!ses->read_buf)
-                return;
-            continue;
-        }
-        if (ret == 0) {
-            /* not a full message: a datagram can't be completed later, drop it */
-            continue;
-        }
-        ses->on_recv_pkg(ses, ses->read_buf->data, ret);
-        if (!ses->read_buf)
+        if (!deliver_packet(ses, ret))
             return;
     }
     nw_buf_free(ses->pool, ses->read_buf);
     ses->read_buf = NULL;
+}
+
+/* the file descriptors a packet brought along: the first, which is passed
+ * on, or -1. one per packet is what nw_ses_send_fd sends; any more a peer
+ * puts in are closed here, or they would stay open in this process */
+static int take_fd(struct msghdr *msg)
+{
+    int first = -1;
+    struct cmsghdr *cmsg;
+    for (cmsg = CMSG_FIRSTHDR(msg); cmsg != NULL; cmsg = CMSG_NXTHDR(msg, cmsg)) {
+        if (cmsg->cmsg_level != SOL_SOCKET || cmsg->cmsg_type != SCM_RIGHTS)
+            continue;
+        size_t count = (cmsg->cmsg_len - CMSG_LEN(0)) / sizeof(int);
+        for (size_t i = 0; i < count; ++i) {
+            int fd;
+            memcpy(&fd, CMSG_DATA(cmsg) + i * sizeof(int), sizeof(fd));
+            if (first < 0)
+                first = fd;
+            else
+                close(fd);
+        }
+    }
+    return first;
 }
 
 /* every packet is a message, or a file descriptor that comes along */
@@ -383,26 +435,25 @@ static void read_packet(nw_ses *ses)
                 report_errno(ses, "recvmsg");
                 return;
             }
-        } else if (ret == 0) {
+        }
+        int fd = take_fd(&msg);
+        /* 0 bytes: the end, unless the packet is an empty one that brought
+         * a file descriptor */
+        if (ret == 0 && fd < 0) {
             on_peer_done(ses);
             return;
         }
         ses->active_time = nw_loop_monotonic();
 
-        struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg);
-        if (cmsg != NULL) {
-            if (cmsg->cmsg_level == SOL_SOCKET && cmsg->cmsg_type == SCM_RIGHTS) {
-                int fd;
-                memcpy(&fd, CMSG_DATA(cmsg), sizeof(fd));
-                if (ses->closing) {
-                    close(fd);
-                    continue;
-                }
-                ses->on_recv_fd(ses, fd);
-                /* the callback may have closed this session */
-                if (!ses->read_buf)
-                    return;
+        if (fd >= 0) {
+            if (ses->closing) {
+                close(fd);
+                continue;
             }
+            ses->on_recv_fd(ses, fd);
+            /* the callback may have closed this session */
+            if (!ses->read_buf)
+                return;
         } else {
             if (ses->closing)
                 continue;
@@ -412,18 +463,8 @@ static void read_packet(nw_ses *ses)
                 ses->on_error(ses, "packet larger than max_pkg_size");
                 return;
             }
-            int pkg_size = ret;
-            ret = ses->decode_pkg(ses, ses->read_buf->data, pkg_size);
-            if (ret < 0) {
-                report_decode_error(ses, ret);
-                return;
-            }
-            if (ret == 0) {
-                /* not a full message: a packet can't be completed later, drop it */
-                continue;
-            }
-            ses->on_recv_pkg(ses, ses->read_buf->data, ret);
-            if (!ses->read_buf)
+            /* broken data closes the connection, as on a stream */
+            if (!deliver_packet(ses, ret) || ses->closing)
                 return;
         }
     }
@@ -547,6 +588,10 @@ static void on_can_accept(nw_ses *ses)
             int ret = ses->on_accept(ses, sockfd, &peer_addr);
             if (ret < 0)
                 close(sockfd);
+            /* stopped from a callback (nw_svr_stop in on_open): the ones
+             * still in the backlog wait there */
+            if (!ev_is_active(&ses->ev))
+                return;
         }
     }
 }

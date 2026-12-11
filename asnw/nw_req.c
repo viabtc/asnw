@@ -2,6 +2,10 @@
  * A small http client: GET or POST without blocking the loop.
  */
 
+# ifndef _GNU_SOURCE
+# define _GNU_SOURCE     /* pthread_setname_np */
+# endif
+
 # include <stdio.h>
 # include <stdlib.h>
 # include <stdarg.h>
@@ -13,6 +17,7 @@
 # include <time.h>
 # include <poll.h>
 # include <netdb.h>
+# include <pthread.h>
 # include <unistd.h>
 # include <sys/socket.h>
 
@@ -493,12 +498,46 @@ static void pool_release(void)
     }
 }
 
+/* a name of their own in top -H, not the one of the loop thread that
+ * started them */
+static int on_thread_start(void *privdata)
+{
+    pthread_setname_np(pthread_self(), "nw_req");
+    return 0;
+}
+
+/* in the child of a fork, on the thread that forked: the request threads
+ * did not come along. forget them, so that the next request starts
+ * threads of its own and nw_loop_release does not wait for ones that are
+ * not there. their memory stays, and requests that were on their way are
+ * not answered */
+static nw_job *left_by_fork;
+
+static void on_fork_child(void)
+{
+    /* kept where it can be found, not lost: freeing it would wait for the
+     * threads */
+    if (pool)
+        left_by_fork = pool;
+    pool = NULL;
+    stopping = 0;
+}
+
+static pthread_once_t fork_once = PTHREAD_ONCE_INIT;
+
+static void watch_fork(void)
+{
+    pthread_atfork(NULL, NULL, on_fork_child);
+}
+
 static int pool_init(void)
 {
     if (pool)
         return 0;
+    pthread_once(&fork_once, watch_fork);
     nw_job_type type;
     memset(&type, 0, sizeof(type));
+    type.on_thread_start = on_thread_start;
     type.on_job = on_job;
     type.on_finish = on_finish;
     type.on_cleanup = on_cleanup;
